@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 TOKEN = os.getenv("VK_TOKEN", "")   # токен берём из переменных окружения
 PHRASE = r"\bваш\s+клан\b"
-TIMEOUT_MINUTES = 5
+TIMEOUT_SECONDS = 295               # 4 минуты 55 секунд = 295 секунд
 REPLY_TEXT = "Клан найден! Ответ через {min} мин."
 
 trigger = re.compile(PHRASE, re.IGNORECASE)
@@ -33,7 +33,7 @@ def process_messages():
         # УБРАЛИ проверку msg["peer_id"] != PEER_ID —
         # теперь реагируем в любом чате и в любой личке
         if trigger.search(msg.get("text", "")):
-            send_time = datetime.now() + timedelta(minutes=TIMEOUT_MINUTES)
+            send_time = datetime.now() + timedelta(seconds=TIMEOUT_SECONDS)
             pending_replies.append((peer_id, msg["from_id"], send_time))
             print(f"Триггер найден в чате {peer_id}. Ответ отправлю в {send_time.strftime('%H:%M:%S')}")
 
@@ -45,7 +45,7 @@ def check_pending():
             try:
                 vk.messages.send(
                     peer_id=peer_id,
-                    message=f"[id{from_id}|Привет!] {REPLY_TEXT.format(min=TIMEOUT_MINUTES)}",
+                    message=f"[id{from_id}|Привет!] {REPLY_TEXT.format(min=TIMEOUT_SECONDS / 60)}",
                     random_id=vk_api.utils.get_random_id(),
                 )
             except vk_api.exceptions.VkApiError as e:
