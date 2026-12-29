@@ -6,7 +6,6 @@ import time
 from datetime import datetime, timedelta
 
 TOKEN = os.getenv("VK_TOKEN", "")   # токен берём из переменных окружения
-PEER_ID = 2000000690                # ID беседы
 PHRASE = r"\bваш\s+клан\b"
 TIMEOUT_MINUTES = 5
 REPLY_TEXT = "Клан найден! Ответ через {min} мин."
@@ -20,29 +19,38 @@ pending_replies = []
 processed_ids = set()
 
 def process_messages():
-    data = vk.messages.getConversations(count=20)
+    data = vk.messages.getConversations(count=200)
     for item in data["items"]:
-        msg = item["last_message"]
-        if msg["id"] in processed_ids:
+        conv = item.get("conversation", {})
+        msg = item.get("last_message") or {}
+        # peer_id берём из обоих мест — где он есть
+        peer_id = conv.get("peer_id") or msg.get("peer_id")
+        if peer_id is None:
+            continue
+        if msg.get("id") is None or msg["id"] in processed_ids:
             continue
         processed_ids.add(msg["id"])
-        if msg["peer_id"] != PEER_ID:
-            continue
-        if trigger.search(msg["text"]):
+        # УБРАЛИ проверку msg["peer_id"] != PEER_ID —
+        # теперь реагируем в любом чате и в любой личке
+        if trigger.search(msg.get("text", "")):
             send_time = datetime.now() + timedelta(minutes=TIMEOUT_MINUTES)
-            pending_replies.append((msg["peer_id"], msg["from_id"], send_time))
-            print(f"Триггер найден. Ответ отправлю в {send_time.strftime('%H:%M:%S')}")
+            pending_replies.append((peer_id, msg["from_id"], send_time))
+            print(f"Триггер найден в чате {peer_id}. Ответ отправлю в {send_time.strftime('%H:%M:%S')}")
 
 def check_pending():
     now = datetime.now()
     for reply in list(pending_replies):
         peer_id, from_id, send_time = reply
         if now >= send_time:
-            vk.messages.send(
-                peer_id=peer_id,
-                message=f"[id{from_id}|Привет!] {REPLY_TEXT.format(min=TIMEOUT_MINUTES)}",
-                random_id=vk_api.utils.get_random_id(),
-            )
+            try:
+                vk.messages.send(
+                    peer_id=peer_id,
+                    message=f"[id{from_id}|Привет!] {REPLY_TEXT.format(min=TIMEOUT_MINUTES)}",
+                    random_id=vk_api.utils.get_random_id(),
+                )
+            except vk_api.exceptions.VkApiError as e:
+                # бота могли выгнать из чата — не даём ошибке уронить остальные ответы
+                print(f"Не удалось отправить в {peer_id}: {e}")
             pending_replies.remove(reply)
             print("Ответ отправлен.")
 
@@ -60,5 +68,5 @@ def listen():
             time.sleep(5)
 
 if __name__ == "__main__":
-    print("Бот запущен, жду точную фразу 'ваш клан'...")
+    print("Бот запущен, жду фразу 'ваш клан' во всех чатах...")
     listen()
