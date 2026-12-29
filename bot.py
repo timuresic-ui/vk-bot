@@ -23,6 +23,9 @@ MIN_SECONDS = 10                    # нижняя граница таймера
 MAX_SECONDS = 86400                 # верхняя граница: сутки
 DEFAULT_TIMEOUT = 410               # значение по умолчанию: 6 минут 50 секунд
 
+GORILLA_MARK = "@gorillabot"        # признак того, что Gorilla отвечает на команду атаки
+ATTACK_WORD = "атака"               # что ищем в командах пользователей, когда ищем заказчика
+
 trigger = re.compile(PHRASE, re.IGNORECASE)
 exact_trigger = re.compile(EXACT_PHRASE, re.IGNORECASE)
 timer_trigger = re.compile(TIMER_PHRASE, re.IGNORECASE)
@@ -56,7 +59,7 @@ TIMEOUT_SECONDS = load_timeout()    # 6 минут 50 секунд, пока н�
 vk_session = vk_api.VkApi(token=TOKEN)
 vk = vk_session.get_api()
 
-# каждый таймер: [peer_id, from_id, send_time, предупреждение отправлено?]
+# каждый таймер: [peer_id, mention_id, send_time, предупреждение отправлено?]
 pending_replies = []
 last_trigger = None                 # (время последней команды, чат команды)
 
@@ -74,8 +77,8 @@ def send_message(peer_id, text):
         random_id=vk_api.utils.get_random_id(),
     )
 
-def fire(peer_id, from_id):
-    """Отправляем 'пуньк' и ставим таймер."""
+def fire(peer_id, mention_id):
+    """Отправляем 'пуньк' и ставим таймер. mention_id — кого упоминать в ответе."""
     global last_trigger
     try:
         send_message(peer_id, PING_TEXT)
@@ -83,13 +86,32 @@ def fire(peer_id, from_id):
     except vk_api.exceptions.VkApiError as e:
         print(f"Не удалось отправить '{PING_TEXT}' в {peer_id}: {e}")
     send_time = datetime.now() + timedelta(seconds=TIMEOUT_SECONDS)
-    pending_replies.append([peer_id, from_id, send_time, False])
+    pending_replies.append([peer_id, mention_id, send_time, False])
     last_trigger = (datetime.now(), peer_id)
-    print(f"Триггер найден в чате {peer_id}. Ответ отправлю в {send_time.strftime('%H:%M:%S')} ({TIMEOUT_SECONDS} сек.)")
+    print(f"Триггер найден в чате {peer_id}. Упомяну id{mention_id}. Ответ отправлю в {send_time.strftime('%H:%M:%S')} ({TIMEOUT_SECONDS} сек.)")
 
 def format_remaining(seconds_left):
     m, s = divmod(max(0, int(seconds_left)), 60)
     return f"{m} мин. {s} сек."
+
+def find_commander(ordered, trigger_index, fallback_id):
+    """Ищем автора команды атаки: идём назад по истории, пропуская сообщения ботов и сообществ."""
+    # ordered — сообщения от старых к новым; trigger_index — позиция триггерного сообщения
+    earlier = ordered[:trigger_index]
+    # 1. Последнее сообщение от человека со словом «атака»
+    for msg in reversed(earlier):
+        from_id = msg.get("from_id")
+        if from_id is None or from_id < 0:
+            continue          # сообщения сообществ (ботов, включая нас и Gorilla) пропускаем
+        if ATTACK_WORD in msg.get("text", "").lower():
+            return from_id
+    # 2. Запасной вариант — последнее сообщение от человека без всяких условий
+    for msg in reversed(earlier):
+        from_id = msg.get("from_id")
+        if from_id is not None and from_id > 0:
+            return from_id
+    # 3. Совсем ничего не нашли — упоминаем автора триггера
+    return fallback_id
 
 def process_messages():
     global TIMEOUT_SECONDS
@@ -117,32 +139,54 @@ def process_messages():
         old_texts = seen_texts.get(peer_id, {})
         first_scan = peer_id not in seen_texts
 
+        items = hist.get("items", [])
+        ordered = list(reversed(items))   # от старых к новым
+        prev_from_id = None               # автор предыдущего сообщения
+
         # Идём от старых к новым, чтобы «пуньк» уходил раньше
-        for msg in reversed(hist.get("items", [])):
+        for idx, msg in enumerate(ordered):
             mid = msg.get("id")
             if mid is None:
                 continue
             text = msg.get("text", "")
-            if (peer_id, mid) in triggered:
-                continue                      # на это сообщение уже реагировали
-            if old_texts.get(mid) == text:
-                continue                      # сообщение не менялось — уже видели
-            # Сообщение новое или отредактировано
-            if trigger.search(text) or exact_trigger.match(text):
-                triggered.add((peer_id, mid))
-                if not first_scan:            # при первом скане старьё не пунькаем
-                    fire(peer_id, msg.get("from_id"))
-            elif timer_trigger.match(text) and not first_scan:
-                triggered.add((peer_id, mid))
-                answer_timer(peer_id)
-            else:
-                m = change_time_trigger.match(text)
-                if m and not first_scan:
+            from_id = msg.get("from_id")
+            if (peer_id, mid) not in triggered and old_texts.get(mid) != text:
+                # Сообщение новое или отредактировано
+                if trigger.search(text) or exact_trigger.match(text):
                     triggered.add((peer_id, mid))
-                    change_time(peer_id, int(m.group(1)))
+                    if not first_scan:        # при первом скане старьё не пунькаем
+                        if exact_trigger.match(text):
+                            # «про»: упоминаем самого автора команды
+                            mention_id = from_id
+                        elif GORILLA_MARK in text.lower():
+                            # Gorilla отвечает на команду атаки — ищем, кто команду подал
+                            mention_id = None
+                            reply = msg.get("reply_message") or {}
+                            rid = reply.get("from_id")
+                            if rid is not None and rid > 0:
+                                mention_id = rid
+                                print(f"У Gorilla есть reply — заказчик id{mention_id}")
+                            if mention_id is None:
+                                mention_id = find_commander(ordered, idx, from_id)
+                                print(f"Заказчик найден по истории: id{mention_id}")
+                        else:
+                            # обычный случай: упоминаем автора предыдущего сообщения
+                            mention_id = prev_from_id if prev_from_id is not None else from_id
+                            if prev_from_id is None:
+                                print(f"Предыдущее сообщение не найдено в истории — упоминаю автора триггера id{from_id}")
+                        fire(peer_id, mention_id)
+                elif timer_trigger.match(text) and not first_scan:
+                    triggered.add((peer_id, mid))
+                    answer_timer(peer_id)
+                else:
+                    m = change_time_trigger.match(text)
+                    if m and not first_scan:
+                        triggered.add((peer_id, mid))
+                        change_time(peer_id, int(m.group(1)))
+            prev_from_id = from_id    # текущее сообщение становится «предыдущим» для следующего
 
         # Запоминаем, что видели, и чистим память
-        seen_texts[peer_id] = {m.get("id"): m.get("text", "") for m in hist.get("items", [])}
+        seen_texts[peer_id] = {m.get("id"): m.get("text", "") for m in items}
         last_seen[peer_id] = (last_id, last_text)
         if len(triggered) > 5000:
             triggered.clear()
@@ -184,7 +228,6 @@ def answer_timer(peer_id):
         except vk_api.exceptions.VkApiError as e:
             print(f"Не удалось отправить ответ на 'таймер' в {peer_id}: {e}")
         return
-    # ближайший по времени срабатывания таймер
     nearest = min(chat_timers, key=lambda t: t[2])
     left = (nearest[2] - now).total_seconds()
     text = f"До ответа осталось {format_remaining(left)}"
@@ -198,24 +241,24 @@ def check_warning():
     """За 10 секунд до конца таймера отправляем предупреждение."""
     now = datetime.now()
     for t in pending_replies:
-        peer_id, from_id, send_time, warned = t
+        peer_id, mention_id, send_time, warned = t
         if not warned and now >= send_time - timedelta(seconds=WARNING_SECONDS):
             try:
                 send_message(peer_id, WARNING_TEXT)
                 print(f"Отправил предупреждение '{WARNING_TEXT}' в чат {peer_id}")
             except vk_api.exceptions.VkApiError as e:
                 print(f"Не удалось отправить предупреждение в {peer_id}: {e}")
-            t[3] = True   # предупреждение отправлено — больше не повторяем
+            t[3] = True
 
 def check_pending():
     now = datetime.now()
     for t in list(pending_replies):
-        peer_id, from_id, send_time, warned = t
+        peer_id, mention_id, send_time, warned = t
         if now >= send_time:
             try:
                 send_message(
                     peer_id,
-                    f"[id{from_id}|Привет!] {REPLY_TEXT.format(m=TIMEOUT_SECONDS // 60, s=TIMEOUT_SECONDS % 60)}",
+                    f"[id{mention_id}|Привет!] {REPLY_TEXT.format(m=TIMEOUT_SECONDS // 60, s=TIMEOUT_SECONDS % 60)}",
                 )
             except vk_api.exceptions.VkApiError as e:
                 print(f"Не удалось отправить в {peer_id}: {e}")
