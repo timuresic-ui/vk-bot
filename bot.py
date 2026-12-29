@@ -7,13 +7,15 @@ from datetime import datetime, timedelta
 
 TOKEN = os.getenv("VK_TOKEN", "")   # токен берём из переменных окружения
 PHRASE = r"\bваш\s+клан\b"
+EXACT_PHRASE = r"^\s*про\s*$"       # команда "про" — только точное совпадение
 TIMEOUT_SECONDS = 290               # 4 минуты 50 секунд = 290 секунд
-PING_TEXT = "Пуньк"
+PING_TEXT = "пуньк"
 REPLY_TEXT = "Клан найден! Ответ через {m} мин. {s} сек."
 IDLE_TIMEOUT = 600                  # 10 минут тишины = 600 секунд
 IDLE_TEXT = "Где атаки? Я уже красный"
 
 trigger = re.compile(PHRASE, re.IGNORECASE)
+exact_trigger = re.compile(EXACT_PHRASE, re.IGNORECASE)
 
 vk_session = vk_api.VkApi(token=TOKEN)
 vk = vk_session.get_api()
@@ -45,20 +47,22 @@ def process_messages():
         except vk_api.exceptions.VkApiError as e:
             print(f"Не удалось получить историю {peer_id}: {e}")
             continue
-        # 3. Идём от старых к новым, чтобы «Пинг» уходил раньше
+        # 3. Идём от старых к новым, чтобы «пуньк» уходил раньше
         for msg in reversed(hist.get("items", [])):
             mid = msg.get("id")
             if mid is None or mid in processed_ids:
                 continue
             processed_ids.add(mid)
-            if trigger.search(msg.get("text", "")):
+            text = msg.get("text", "")
+            # «ваш клан» — где угодно в тексте, «про» — только если сообщение целиком «про»
+            if trigger.search(text) or exact_trigger.match(text):
                 from_id = msg["from_id"]
-                # Сразу отправляем "Пинг"
+                # Сразу отправляем "пуньк"
                 try:
                     send_message(peer_id, PING_TEXT)
-                    print(f"Отправил 'Пинг' в чат {peer_id}")
+                    print(f"Отправил '{PING_TEXT}' в чат {peer_id}")
                 except vk_api.exceptions.VkApiError as e:
-                    print(f"Не удалось отправить 'Пинг' в {peer_id}: {e}")
+                    print(f"Не удалось отправить '{PING_TEXT}' в {peer_id}: {e}")
                 # Запускаем таймер на отложенный ответ
                 send_time = datetime.now() + timedelta(seconds=TIMEOUT_SECONDS)
                 pending_replies.append((peer_id, from_id, send_time))
@@ -113,5 +117,5 @@ def listen():
             time.sleep(5)
 
 if __name__ == "__main__":
-    print("Бот запущен, жду фразу 'ваш клан' во всех чатах...")
+    print("Бот запущен, жду команды 'ваш клан' или 'про' во всех чатах...")
     listen()
