@@ -8,19 +8,25 @@ from datetime import datetime, timedelta
 TOKEN = os.getenv("VK_TOKEN", "")   # токен берём из переменных окружения
 PHRASE = r"\bваш\s+клан\b"
 EXACT_PHRASE = r"^\s*про\s*$"       # команда "про" — только точное совпадение
+TIMER_PHRASE = r"^\s*таймер\s*$"    # команда "таймер" — только точное совпадение
 TIMEOUT_SECONDS = 410               # 6 минут 50 секунд = 410 секунд
 PING_TEXT = "пуньк"
 REPLY_TEXT = "Клан найден! Ответ через {m} мин. {s} сек."
+WARNING_SECONDS = 10                # за сколько секунд до конца таймера предупреждаем
+WARNING_TEXT = "Клан атака"
+NO_TIMER_TEXT = "Таймер не запущен"
 IDLE_TIMEOUT = 600                  # 10 минут тишины = 600 секунд
 IDLE_TEXT = "Где атаки? Я уже красный"
 HIST_COUNT = 20                     # сколько последних сообщений смотрим в каждой беседе
 
 trigger = re.compile(PHRASE, re.IGNORECASE)
 exact_trigger = re.compile(EXACT_PHRASE, re.IGNORECASE)
+timer_trigger = re.compile(TIMER_PHRASE, re.IGNORECASE)
 
 vk_session = vk_api.VkApi(token=TOKEN)
 vk = vk_session.get_api()
 
+# каждый таймер: [peer_id, from_id, send_time, предупреждение отправлено?]
 pending_replies = []
 last_trigger = None                 # (время последней команды, чат команды)
 
@@ -47,9 +53,13 @@ def fire(peer_id, from_id):
     except vk_api.exceptions.VkApiError as e:
         print(f"Не удалось отправить '{PING_TEXT}' в {peer_id}: {e}")
     send_time = datetime.now() + timedelta(seconds=TIMEOUT_SECONDS)
-    pending_replies.append((peer_id, from_id, send_time))
+    pending_replies.append([peer_id, from_id, send_time, False])
     last_trigger = (datetime.now(), peer_id)
     print(f"Триггер найден в чате {peer_id}. Ответ отправлю в {send_time.strftime('%H:%M:%S')}")
+
+def format_remaining(seconds_left):
+    m, s = divmod(max(0, int(seconds_left)), 60)
+    return f"{m} мин. {s} сек."
 
 def process_messages():
     data = vk.messages.getConversations(count=200)
@@ -91,6 +101,9 @@ def process_messages():
                 triggered.add((peer_id, mid))
                 if not first_scan:            # при первом скане старьё не пунькаем
                     fire(peer_id, msg.get("from_id"))
+            elif timer_trigger.match(text) and not first_scan:
+                triggered.add((peer_id, mid))
+                answer_timer(peer_id)
 
         # Запоминаем, что видели, и чистим память
         seen_texts[peer_id] = {m.get("id"): m.get("text", "") for m in hist.get("items", [])}
@@ -102,10 +115,44 @@ def process_messages():
                 last_seen.pop(k, None)
                 seen_texts.pop(k, None)
 
+def answer_timer(peer_id):
+    """Отвечаем, сколько осталось до ближайшего таймера в этом чате."""
+    now = datetime.now()
+    chat_timers = [t for t in pending_replies if t[0] == peer_id]
+    if not chat_timers:
+        try:
+            send_message(peer_id, NO_TIMER_TEXT)
+            print(f"В {peer_id} нет активных таймеров — ответил об этом")
+        except vk_api.exceptions.VkApiError as e:
+            print(f"Не удалось отправить ответ на 'таймер' в {peer_id}: {e}")
+        return
+    # ближайший по времени срабатывания таймер
+    nearest = min(chat_timers, key=lambda t: t[2])
+    left = (nearest[2] - now).total_seconds()
+    text = f"До ответа осталось {format_remaining(left)}"
+    try:
+        send_message(peer_id, text)
+        print(f"Ответил на 'таймер' в {peer_id}: осталось {format_remaining(left)}")
+    except vk_api.exceptions.VkApiError as e:
+        print(f"Не удалось отправить ответ на 'таймер' в {peer_id}: {e}")
+
+def check_warning():
+    """За 10 секунд до конца таймера отправляем предупреждение."""
+    now = datetime.now()
+    for t in pending_replies:
+        peer_id, from_id, send_time, warned = t
+        if not warned and now >= send_time - timedelta(seconds=WARNING_SECONDS):
+            try:
+                send_message(peer_id, WARNING_TEXT)
+                print(f"Отправил предупреждение '{WARNING_TEXT}' в чат {peer_id}")
+            except vk_api.exceptions.VkApiError as e:
+                print(f"Не удалось отправить предупреждение в {peer_id}: {e}")
+            t[3] = True   # предупреждение отправлено — больше не повторяем
+
 def check_pending():
     now = datetime.now()
-    for reply in list(pending_replies):
-        peer_id, from_id, send_time = reply
+    for t in list(pending_replies):
+        peer_id, from_id, send_time, warned = t
         if now >= send_time:
             try:
                 send_message(
@@ -114,7 +161,7 @@ def check_pending():
                 )
             except vk_api.exceptions.VkApiError as e:
                 print(f"Не удалось отправить в {peer_id}: {e}")
-            pending_replies.remove(reply)
+            pending_replies.remove(t)
             print("Ответ отправлен.")
 
 def check_idle():
@@ -135,6 +182,7 @@ def listen():
     while True:
         try:
             process_messages()
+            check_warning()
             check_pending()
             check_idle()
             time.sleep(2)
@@ -146,5 +194,5 @@ def listen():
             time.sleep(5)
 
 if __name__ == "__main__":
-    print("Бот запущен, жду команды 'ваш клан' или 'про' во всех чатах...")
+    print("Бот запущен, жду команды 'ваш клан', 'про' или 'таймер' во всех чатах...")
     listen()
