@@ -8,11 +8,12 @@ from datetime import datetime, timedelta
 TOKEN = os.getenv("VK_TOKEN", "")   # токен берём из переменных окружения
 PHRASE = r"\bваш\s+клан\b"
 EXACT_PHRASE = r"^\s*про\s*$"       # команда "про" — только точное совпадение
-TIMEOUT_SECONDS = 290               # 4 минуты 50 секунд = 290 секунд
+TIMEOUT_SECONDS = 410               # 6 минут 50 секунд = 410 секунд
 PING_TEXT = "пуньк"
 REPLY_TEXT = "Клан найден! Ответ через {m} мин. {s} сек."
 IDLE_TIMEOUT = 600                  # 10 минут тишины = 600 секунд
 IDLE_TEXT = "Где атаки? Я уже красный"
+HIST_COUNT = 20                     # сколько последних сообщений смотрим в каждой беседе
 
 trigger = re.compile(PHRASE, re.IGNORECASE)
 exact_trigger = re.compile(EXACT_PHRASE, re.IGNORECASE)
@@ -21,8 +22,14 @@ vk_session = vk_api.VkApi(token=TOKEN)
 vk = vk_session.get_api()
 
 pending_replies = []
-processed_ids = set()
 last_trigger = None                 # (время последней команды, чат команды)
+
+# peer_id -> {msg_id: текст} — что бот видел в этой беседе в прошлый скан
+seen_texts = {}
+# peer_id -> (id последнего сообщения, его текст) — для быстрой проверки «а менялось ли вообще»
+last_seen = {}
+# (peer_id, msg_id) — сообщения, на которые уже сработали, чтобы не пунькать повторно
+triggered = set()
 
 def send_message(peer_id, text):
     vk.messages.send(
@@ -31,9 +38,20 @@ def send_message(peer_id, text):
         random_id=vk_api.utils.get_random_id(),
     )
 
-def process_messages():
+def fire(peer_id, from_id):
+    """Отправляем 'пуньк' и ставим таймер."""
     global last_trigger
-    # 1. Узнаём, какие беседы обновились
+    try:
+        send_message(peer_id, PING_TEXT)
+        print(f"Отправил '{PING_TEXT}' в чат {peer_id}")
+    except vk_api.exceptions.VkApiError as e:
+        print(f"Не удалось отправить '{PING_TEXT}' в {peer_id}: {e}")
+    send_time = datetime.now() + timedelta(seconds=TIMEOUT_SECONDS)
+    pending_replies.append((peer_id, from_id, send_time))
+    last_trigger = (datetime.now(), peer_id)
+    print(f"Триггер найден в чате {peer_id}. Ответ отправлю в {send_time.strftime('%H:%M:%S')}")
+
+def process_messages():
     data = vk.messages.getConversations(count=200)
     for item in data["items"]:
         conv = item.get("conversation", {})
@@ -41,37 +59,48 @@ def process_messages():
         peer_id = conv.get("peer_id") or last_msg.get("peer_id")
         if peer_id is None:
             continue
-        # 2. Для каждой беседы берём последние 20 сообщений из истории
+        last_id = last_msg.get("id")
+        last_text = last_msg.get("text", "")
+
+        # Лезем в историю, только если беседа изменилась: новое сообщение или правка последнего
+        prev = last_seen.get(peer_id)
+        if prev is not None and prev[0] == last_id and prev[1] == last_text:
+            continue
+
         try:
-            hist = vk.messages.getHistory(peer_id=peer_id, count=20)
+            hist = vk.messages.getHistory(peer_id=peer_id, count=HIST_COUNT)
         except vk_api.exceptions.VkApiError as e:
             print(f"Не удалось получить историю {peer_id}: {e}")
             continue
-        # 3. Идём от старых к новым, чтобы «пуньк» уходил раньше
+
+        old_texts = seen_texts.get(peer_id, {})
+        first_scan = peer_id not in seen_texts
+
+        # Идём от старых к новым, чтобы «пуньк» уходил раньше
         for msg in reversed(hist.get("items", [])):
             mid = msg.get("id")
-            if mid is None or mid in processed_ids:
+            if mid is None:
                 continue
-            processed_ids.add(mid)
             text = msg.get("text", "")
-            # «ваш клан» — где угодно в тексте, «про» — только если сообщение целиком «про»
+            if (peer_id, mid) in triggered:
+                continue                      # на это сообщение уже реагировали
+            if old_texts.get(mid) == text:
+                continue                      # сообщение не менялось — уже видели
+            # Сообщение новое или отредактировано
             if trigger.search(text) or exact_trigger.match(text):
-                from_id = msg["from_id"]
-                # Сразу отправляем "пуньк"
-                try:
-                    send_message(peer_id, PING_TEXT)
-                    print(f"Отправил '{PING_TEXT}' в чат {peer_id}")
-                except vk_api.exceptions.VkApiError as e:
-                    print(f"Не удалось отправить '{PING_TEXT}' в {peer_id}: {e}")
-                # Запускаем таймер на отложенный ответ
-                send_time = datetime.now() + timedelta(seconds=TIMEOUT_SECONDS)
-                pending_replies.append((peer_id, from_id, send_time))
-                # Сбрасываем «таймер тишины»
-                last_trigger = (datetime.now(), peer_id)
-                print(f"Триггер найден в чате {peer_id}. Ответ отправлю в {send_time.strftime('%H:%M:%S')}")
-        # Чистим память, чтобы processed_ids не рос бесконечно
-        if len(processed_ids) > 5000:
-            processed_ids.clear()
+                triggered.add((peer_id, mid))
+                if not first_scan:            # при первом скане старьё не пунькаем
+                    fire(peer_id, msg.get("from_id"))
+
+        # Запоминаем, что видели, и чистим память
+        seen_texts[peer_id] = {m.get("id"): m.get("text", "") for m in hist.get("items", [])}
+        last_seen[peer_id] = (last_id, last_text)
+        if len(triggered) > 5000:
+            triggered.clear()
+        if len(last_seen) > 300:
+            for k in list(last_seen)[:len(last_seen) - 300]:
+                last_seen.pop(k, None)
+                seen_texts.pop(k, None)
 
 def check_pending():
     now = datetime.now()
