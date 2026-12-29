@@ -7,8 +7,11 @@ from datetime import datetime, timedelta
 
 TOKEN = os.getenv("VK_TOKEN", "")   # токен берём из переменных окружения
 PHRASE = r"\bваш\s+клан\b"
-TIMEOUT_SECONDS = 295               # 4 минуты 55 секунд = 295 секунд
-REPLY_TEXT = "Клан найден! Ответ через {min} мин."
+TIMEOUT_SECONDS = 290               # 4 минуты 50 секунд = 290 секунд
+PING_TEXT = "Пинг"
+REPLY_TEXT = "Клан найден! Ответ через {m} мин. {s} сек."
+IDLE_TIMEOUT = 600                  # 10 минут тишины = 600 секунд
+IDLE_TEXT = "Где атаки? Я уже красный"
 
 trigger = re.compile(PHRASE, re.IGNORECASE)
 
@@ -17,8 +20,17 @@ vk = vk_session.get_api()
 
 pending_replies = []
 processed_ids = set()
+last_trigger = None                 # (время последней команды, чат команды)
+
+def send_message(peer_id, text):
+    vk.messages.send(
+        peer_id=peer_id,
+        message=text,
+        random_id=vk_api.utils.get_random_id(),
+    )
 
 def process_messages():
+    global last_trigger
     data = vk.messages.getConversations(count=200)
     for item in data["items"]:
         conv = item.get("conversation", {})
@@ -30,11 +42,20 @@ def process_messages():
         if msg.get("id") is None or msg["id"] in processed_ids:
             continue
         processed_ids.add(msg["id"])
-        # УБРАЛИ проверку msg["peer_id"] != PEER_ID —
-        # теперь реагируем в любом чате и в любой личке
+        # Реагируем в любом чате и в любой личке
         if trigger.search(msg.get("text", "")):
+            from_id = msg["from_id"]
+            # 1. Сразу отправляем "Пинг"
+            try:
+                send_message(peer_id, PING_TEXT)
+                print(f"Отправил 'Пинг' в чат {peer_id}")
+            except vk_api.exceptions.VkApiError as e:
+                print(f"Не удалось отправить 'Пинг' в {peer_id}: {e}")
+            # 2. Запускаем таймер на отложенный ответ
             send_time = datetime.now() + timedelta(seconds=TIMEOUT_SECONDS)
-            pending_replies.append((peer_id, msg["from_id"], send_time))
+            pending_replies.append((peer_id, from_id, send_time))
+            # 3. Обнуляем «таймер тишины» — команда была, счётчик 10 минут начинается заново
+            last_trigger = (datetime.now(), peer_id)
             print(f"Триггер найден в чате {peer_id}. Ответ отправлю в {send_time.strftime('%H:%M:%S')}")
 
 def check_pending():
@@ -43,10 +64,9 @@ def check_pending():
         peer_id, from_id, send_time = reply
         if now >= send_time:
             try:
-                vk.messages.send(
-                    peer_id=peer_id,
-                    message=f"[id{from_id}|Привет!] {REPLY_TEXT.format(min=TIMEOUT_SECONDS / 60)}",
-                    random_id=vk_api.utils.get_random_id(),
+                send_message(
+                    peer_id,
+                    f"[id{from_id}|Привет!] {REPLY_TEXT.format(m=TIMEOUT_SECONDS // 60, s=TIMEOUT_SECONDS % 60)}",
                 )
             except vk_api.exceptions.VkApiError as e:
                 # бота могли выгнать из чата — не даём ошибке уронить остальные ответы
@@ -54,11 +74,27 @@ def check_pending():
             pending_replies.remove(reply)
             print("Ответ отправлен.")
 
+def check_idle():
+    """Если 10 минут после последней команды нет новой — напоминаем."""
+    global last_trigger
+    if last_trigger is None:
+        return
+    last_time, peer_id = last_trigger
+    if datetime.now() - last_time >= timedelta(seconds=IDLE_TIMEOUT):
+        try:
+            send_message(peer_id, IDLE_TEXT)
+            print(f"Отправил напоминание в чат {peer_id} после {IDLE_TIMEOUT // 60} минут тишины")
+        except vk_api.exceptions.VkApiError as e:
+            print(f"Не удалось отправить напоминание в {peer_id}: {e}")
+        # Пока не придёт новая команда — больше не напоминаем
+        last_trigger = None
+
 def listen():
     while True:
         try:
             process_messages()
             check_pending()
+            check_idle()
             time.sleep(2)
         except vk_api.exceptions.VkApiError as e:
             print(f"Ошибка VK API: {e}")
