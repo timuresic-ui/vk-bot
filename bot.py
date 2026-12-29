@@ -1,26 +1,16 @@
 import os
-import re
-import time
-import logging
-import traceback
-from datetime import datetime, timedelta
-
 import vk_api
 import vk_api.utils
-import vk_api.exceptions
-from vk_api.bot_longpoll import VkBotLongPoll
+import re
+import time
+from datetime import datetime, timedelta
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-log = logging.getLogger("bot")
-
-TOKEN = os.getenv("VK_TOKEN", "")
-raw_group_id = (os.getenv("VK_GROUP_ID", "") or os.getenv("GROUP_ID", "")).strip()
-GROUP_ID = int(raw_group_id) if raw_group_id.isdigit() else 0
+TOKEN = os.getenv("VK_TOKEN", "")   # токен берём из переменных окружения
 PHRASE = r"\bваш\s+клан\b"
-TIMEOUT_SECONDS = 290                 # 4 мин 50 сек
-PING_TEXT = "Пинг"
+TIMEOUT_SECONDS = 290               # 4 минуты 50 секунд = 290 секунд
+PING_TEXT = "Пуньк"
 REPLY_TEXT = "Клан найден! Ответ через {m} мин. {s} сек."
-IDLE_TIMEOUT = 600                    # 10 минут тишины
+IDLE_TIMEOUT = 600                  # 10 минут тишины = 600 секунд
 IDLE_TEXT = "Где атаки? Я уже красный"
 
 trigger = re.compile(PHRASE, re.IGNORECASE)
@@ -28,15 +18,9 @@ trigger = re.compile(PHRASE, re.IGNORECASE)
 vk_session = vk_api.VkApi(token=TOKEN)
 vk = vk_session.get_api()
 
-if GROUP_ID == 0:
-    raise SystemExit("Не задан VK_GROUP_ID — добавь переменную окружения с ID группы")
-
-longpoll = VkBotLongPoll(vk_session, GROUP_ID, wait=2)
-
 pending_replies = []
 processed_ids = set()
-last_trigger = None
-
+last_trigger = None                 # (время последней команды, чат команды)
 
 def send_message(peer_id, text):
     vk.messages.send(
@@ -45,38 +29,45 @@ def send_message(peer_id, text):
         random_id=vk_api.utils.get_random_id(),
     )
 
-
-def handle_event(event):
+def process_messages():
     global last_trigger
-    if event.type != "message_new":
-        return
-    # объект события бывает в двух форматах — обрабатываем оба
-    msg = event.object["message"] if isinstance(event.object, dict) else event.object.message
-    from_id = msg["from_id"]
-    if from_id < 0:          # сообщения от сообществ и ботов игнорируем
-        return
-    peer_id = msg["peer_id"]
-    msg_id = msg["id"]
-    if msg_id in processed_ids:
-        return
-    processed_ids.add(msg_id)
-    if len(processed_ids) > 5000:
-        processed_ids.clear()
-
-    text = msg.get("text", "")
-    log.info("Входящее от %s в чате %s: %r", from_id, peer_id, text)
-
-    if trigger.search(text):
+    # 1. Узнаём, какие беседы обновились
+    data = vk.messages.getConversations(count=200)
+    for item in data["items"]:
+        conv = item.get("conversation", {})
+        last_msg = item.get("last_message") or {}
+        peer_id = conv.get("peer_id") or last_msg.get("peer_id")
+        if peer_id is None:
+            continue
+        # 2. Для каждой беседы берём последние 20 сообщений из истории
         try:
-            send_message(peer_id, PING_TEXT)
-            log.info("Отправил 'Пинг' в чат %s", peer_id)
+            hist = vk.messages.getHistory(peer_id=peer_id, count=20)
         except vk_api.exceptions.VkApiError as e:
-            log.error("Не удалось отправить 'Пинг' в %s: %s", peer_id, e)
-        send_time = datetime.now() + timedelta(seconds=TIMEOUT_SECONDS)
-        pending_replies.append((peer_id, from_id, send_time))
-        last_trigger = (datetime.now(), peer_id)
-        log.info("Триггер найден. Ответ отправлю в %s", send_time.strftime("%H:%M:%S"))
-
+            print(f"Не удалось получить историю {peer_id}: {e}")
+            continue
+        # 3. Идём от старых к новым, чтобы «Пинг» уходил раньше
+        for msg in reversed(hist.get("items", [])):
+            mid = msg.get("id")
+            if mid is None or mid in processed_ids:
+                continue
+            processed_ids.add(mid)
+            if trigger.search(msg.get("text", "")):
+                from_id = msg["from_id"]
+                # Сразу отправляем "Пинг"
+                try:
+                    send_message(peer_id, PING_TEXT)
+                    print(f"Отправил 'Пинг' в чат {peer_id}")
+                except vk_api.exceptions.VkApiError as e:
+                    print(f"Не удалось отправить 'Пинг' в {peer_id}: {e}")
+                # Запускаем таймер на отложенный ответ
+                send_time = datetime.now() + timedelta(seconds=TIMEOUT_SECONDS)
+                pending_replies.append((peer_id, from_id, send_time))
+                # Сбрасываем «таймер тишины»
+                last_trigger = (datetime.now(), peer_id)
+                print(f"Триггер найден в чате {peer_id}. Ответ отправлю в {send_time.strftime('%H:%M:%S')}")
+        # Чистим память, чтобы processed_ids не рос бесконечно
+        if len(processed_ids) > 5000:
+            processed_ids.clear()
 
 def check_pending():
     now = datetime.now()
@@ -88,13 +79,13 @@ def check_pending():
                     peer_id,
                     f"[id{from_id}|Привет!] {REPLY_TEXT.format(m=TIMEOUT_SECONDS // 60, s=TIMEOUT_SECONDS % 60)}",
                 )
-                log.info("Отложенный ответ отправлен в чат %s", peer_id)
             except vk_api.exceptions.VkApiError as e:
-                log.error("Не удалось отправить в %s: %s", peer_id, e)
+                print(f"Не удалось отправить в {peer_id}: {e}")
             pending_replies.remove(reply)
-
+            print("Ответ отправлен.")
 
 def check_idle():
+    """Если 10 минут после последней команды нет новой — напоминаем."""
     global last_trigger
     if last_trigger is None:
         return
@@ -102,36 +93,25 @@ def check_idle():
     if datetime.now() - last_time >= timedelta(seconds=IDLE_TIMEOUT):
         try:
             send_message(peer_id, IDLE_TEXT)
-            log.info("Отправил напоминание в чат %s", peer_id)
+            print(f"Отправил напоминание в чат {peer_id} после {IDLE_TIMEOUT // 60} минут тишины")
         except vk_api.exceptions.VkApiError as e:
-            log.error("Не удалось отправить напоминание в %s: %s", peer_id, e)
+            print(f"Не удалось отправить напоминание в {peer_id}: {e}")
         last_trigger = None
-
 
 def listen():
     while True:
         try:
-            for event in longpoll.check():
-                # защита каждого события отдельно: если одно упадёт — остальные дойдут
-                try:
-                    handle_event(event)
-                except Exception:
-                    log.error("Ошибка обработки события:")
-                    traceback.print_exc()
-            try:
-                check_pending()
-                check_idle()
-            except Exception:
-                traceback.print_exc()
+            process_messages()
+            check_pending()
+            check_idle()
+            time.sleep(2)
         except vk_api.exceptions.VkApiError as e:
-            log.error("Ошибка VK API: %s — переподключаюсь через 5 сек", e)
+            print(f"Ошибка VK API: {e}")
             time.sleep(5)
-        except Exception:
-            log.error("Неизвестная ошибка:")
-            traceback.print_exc()
+        except Exception as e:
+            print(f"Ошибка: {e}")
             time.sleep(5)
-
 
 if __name__ == "__main__":
-    log.info("Бот запущен (Long Poll), жду фразу 'ваш клан'")
+    print("Бот запущен, жду фразу 'ваш клан' во всех чатах...")
     listen()
