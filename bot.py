@@ -29,6 +29,7 @@ HIST_COUNT = 20                     # сколько последних сооб
 MIN_SECONDS = 10                    # нижняя граница таймера
 MAX_SECONDS = 86400                 # верхняя граница: сутки
 DEFAULT_TIMEOUT = 410               # значение по умолчанию: 6 минут 50 секунд
+SCAN_INTERVAL = 2                   # пауза основного цикла, сек
 
 DEBUG_MESSAGES = os.getenv("DEBUG_MESSAGES", "0") == "1"   # 1 — писать каждое событие в лог
 
