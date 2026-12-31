@@ -9,7 +9,7 @@ import vk_api.utils
 import re
 from datetime import datetime, timedelta
 
-BOT_VERSION = "2.6"
+BOT_VERSION = "2.7"
 TOKEN = os.getenv("VK_TOKEN", "")              # токен из переменных окружения
 GROUP_ID = int(os.getenv("VK_GROUP_ID", "0"))  # id группы бота — для лонгполла (кнопки)
 
@@ -73,6 +73,8 @@ last_seen = {}
 triggered = set()
 # id нажатий кнопок — защита от повторной доставки события
 event_seen = set()
+# user_id -> "Имя Фамилия" — кэш имён для списка таймеров
+user_names = {}
 # блокировка на запись общих структур из двух потоков
 state_lock = threading.Lock()
 
@@ -89,6 +91,25 @@ def send_message(peer_id, text, keyboard=None):
     if keyboard:
         kwargs["keyboard"] = keyboard
     vk.messages.send(**kwargs)
+
+def get_user_name(user_id):
+    """Имя пользователя по id, с кэшем. При сбое — просто 'id...'.
+    Одним запросом забираем сразу всех, кого ещё не знаем."""
+    with state_lock:
+        if user_id in user_names:
+            return user_names[user_id]
+        need = [uid for uid in {t["user_id"] for t in pending_replies if t["user_id"]} if uid not in user_names]
+        if user_id not in need:
+            need.append(user_id)
+    try:
+        resp = vk.users.get(user_ids=need)
+        with state_lock:
+            for info in resp:
+                user_names[info["id"]] = f"{info['first_name']} {info['last_name']}"
+    except Exception as e:
+        log(f"Не удалось получить имена ({need}): {e}")
+    with state_lock:
+        return user_names.get(user_id, f"id{user_id}")
 
 def format_remaining(seconds_left):
     m, s = divmod(max(0, int(seconds_left)), 60)
@@ -274,7 +295,7 @@ def process_messages():
                     seen_texts.pop(k, None)
 
 def answer_timer(peer_id):
-    """Отвечаем списком всех таймеров в этом чате: причина, у кого и сколько осталось."""
+    """Отвечаем списком всех таймеров в этом чате: причина, имя, сколько осталось."""
     now = datetime.now()
     with state_lock:
         chat_timers = [t for t in pending_replies if t["peer_id"] == peer_id]
@@ -289,8 +310,11 @@ def answer_timer(peer_id):
     chat_timers.sort(key=lambda t: t["send_time"])
     lines = []
     for i, t in enumerate(chat_timers, 1):
+        if t["user_id"]:
+            who = get_user_name(t["user_id"])
+        else:
+            who = "без упоминания"
         left = (t["send_time"] - now).total_seconds()
-        who = f"[id{t['user_id']}|Кто-то]" if t["user_id"] else "без упоминания"
         lines.append(f"{i}. {t['reason']} — {who} — осталось {format_remaining(left)}")
     text = "Активные таймеры:\n" + "\n".join(lines)
     try:
