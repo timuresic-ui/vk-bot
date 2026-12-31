@@ -9,7 +9,7 @@ import vk_api.utils
 import re
 from datetime import datetime, timedelta
 
-BOT_VERSION = "2.5"
+BOT_VERSION = "2.6"
 TOKEN = os.getenv("VK_TOKEN", "")              # токен из переменных окружения
 GROUP_ID = int(os.getenv("VK_GROUP_ID", "0"))  # id группы бота — для лонгполла (кнопки)
 
@@ -101,7 +101,7 @@ def format_duration(seconds):
     return f"{seconds} сек."
 
 def set_timer(peer_id, user_id, seconds, reason):
-    """Ставим таймер. Возвращает время срабатывания."""
+    """Ставим таймер. user_id может быть None — тогда в финале упоминания не будет."""
     send_time = datetime.now() + timedelta(seconds=seconds)
     with state_lock:
         pending_replies.append({
@@ -110,20 +110,22 @@ def set_timer(peer_id, user_id, seconds, reason):
             "send_time": send_time,
             "reason": reason,
         })
-    log(f"Таймер '{reason}' в чате {peer_id}: упомяну id{user_id}, сработает в {send_time.strftime('%H:%M:%S')} ({format_duration(seconds)})")
+    log(f"Таймер '{reason}' в чате {peer_id}: упомяну {('id' + str(user_id)) if user_id else 'без упоминания'}, сработает в {send_time.strftime('%H:%M:%S')} ({format_duration(seconds)})")
     return send_time
 
-def find_word_author(ordered, trigger_index, word, fallback_id):
-    """Ищем последнего, кто до команды писал слово word."""
+def find_word_author(ordered, trigger_index, word, exclude_ids=None):
+    """Ищем последнего, кто до команды писал слово word. exclude_ids — чьи сообщения игнорировать."""
+    if exclude_ids is None:
+        exclude_ids = set()
     earlier = ordered[:trigger_index]
     for msg in reversed(earlier):
         from_id = msg.get("from_id")
-        if from_id is None or from_id < 0:
+        if from_id is None or from_id <= 0 or from_id in exclude_ids:
             continue
         if word in msg.get("text", "").lower():
             return from_id
-    # не нашли — напомним автору самой команды
-    return fallback_id
+    # не нашли
+    return None
 
 def process_messages():
     """Основная логика: скан бесед, разбор новых сообщений. Только беседы, личка игнорируется."""
@@ -163,16 +165,22 @@ def process_messages():
                 continue
             text = msg.get("text", "")
             from_id = msg.get("from_id")
-            # сообщения от сообществ и ботов не обрабатываем: некого упоминать
-            if from_id is None or from_id <= 0:
+            if from_id is None:
                 continue
+            # свои сообщения сообщества бота не обрабатываем никогда
+            if from_id == -GROUP_ID:
+                continue
+            # сообщения от сообществ: слушаем только их команды про бонус
+            m_bonus = bonus_trigger.search(text) if from_id < 0 else None
+            if from_id < 0 and not m_bonus:
+                continue
+
             if (peer_id, mid) in triggered or old_texts.get(mid) == text:
                 continue
             # Сообщение новое или отредактировано
-            m_uw = underwater_trigger.search(text)
-            m_race = race_trigger.search(text)
-            m_bonus = bonus_trigger.search(text)
-            m_manual = manual_trigger.match(text)
+            m_uw = underwater_trigger.search(text) if from_id > 0 else None
+            m_race = race_trigger.search(text) if from_id > 0 else None
+            m_manual = manual_trigger.match(text) if from_id > 0 else None
 
             if m_uw or m_race:
                 triggered.add((peer_id, mid))
@@ -203,18 +211,25 @@ def process_messages():
                         except Exception as e:
                             log(f"Не удалось отправить отказ в {peer_id}: {e}")
                     else:
-                        who = find_word_author(ordered, idx, BONUS_WORD, fallback_id=from_id)
-                        if who == from_id:
-                            log(f"В {peer_id} не нашёл автора 'бонус' в истории — напомню автору команды id{from_id}")
+                        who = find_word_author(ordered, idx, BONUS_WORD)
+                        if who is None:
+                            log(f"В {peer_id} не нашёл автора 'бонус' в истории — напомню в чат без упоминания")
                         else:
                             log(f"В {peer_id} автор 'бонус' найден по истории: id{who}")
                         set_timer(peer_id, who, hours * 3600, "бонус")
                         try:
-                            send_message(
-                                peer_id,
-                                f"Бонус через {hours} ч. — напомню [id{who}|этому игроку]",
-                                keyboard=LOG_KEYBOARD,
-                            )
+                            if who is not None:
+                                send_message(
+                                    peer_id,
+                                    f"Бонус через {hours} ч. — напомню [id{who}|этому игроку]",
+                                    keyboard=LOG_KEYBOARD,
+                                )
+                            else:
+                                send_message(
+                                    peer_id,
+                                    f"Бонус через {hours} ч. — не нашёл, кому напоминать, напомню в чат",
+                                    keyboard=LOG_KEYBOARD,
+                                )
                         except Exception as e:
                             log(f"Не удалось отправить подтверждение в {peer_id}: {e}")
             elif m_manual:
@@ -275,7 +290,8 @@ def answer_timer(peer_id):
     lines = []
     for i, t in enumerate(chat_timers, 1):
         left = (t["send_time"] - now).total_seconds()
-        lines.append(f"{i}. {t['reason']} — [id{t['user_id']}|Кто-то] — осталось {format_remaining(left)}")
+        who = f"[id{t['user_id']}|Кто-то]" if t["user_id"] else "без упоминания"
+        lines.append(f"{i}. {t['reason']} — {who} — осталось {format_remaining(left)}")
     text = "Активные таймеры:\n" + "\n".join(lines)
     try:
         send_message(peer_id, text)
@@ -289,11 +305,9 @@ def check_pending():
     with state_lock:
         due = [t for t in pending_replies if now >= t["send_time"]]
     for t in due:
+        mention = f"[id{t['user_id']}|Время!] " if t["user_id"] else ""
         try:
-            send_message(
-                t["peer_id"],
-                f"[id{t['user_id']}|Время!] {FINAL_TEXTS[t['reason']]}",
-            )
+            send_message(t["peer_id"], f"{mention}{FINAL_TEXTS[t['reason']]}")
         except Exception as e:
             log(f"Не удалось отправить в {t['peer_id']}: {e}")
         with state_lock:
@@ -423,5 +437,5 @@ if __name__ == "__main__":
     if not TOKEN:
         log("ОШИБКА: не задан VK_TOKEN")
     else:
-        log(f"Бот {BOT_VERSION} запущен (скан {SCAN_INTERVAL} сек., только беседы, кнопки через Long Poll). Команды: 'через N', 'подводное плавание', 'гонка', 'следующий бонус через N ч.', 'таймер'/'лог'.")
+        log(f"Бот {BOT_VERSION} запущен (скан {SCAN_INTERVAL} сек., только беседы, кнопки через Long Poll). Команды: 'через N', 'подводное плавание', 'гонка', 'следующий бонус через N ч.' (в том числе от сообществ), 'таймер'/'лог'.")
         listen()
