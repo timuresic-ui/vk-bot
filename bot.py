@@ -9,26 +9,27 @@ import vk_api.utils
 import re
 from datetime import datetime, timedelta
 
-BOT_VERSION = "2.2"
+BOT_VERSION = "2.3"
 TOKEN = os.getenv("VK_TOKEN", "")              # токен из переменных окружения
 GROUP_ID = int(os.getenv("VK_GROUP_ID", "0"))  # id группы бота — для лонгполла (кнопки)
 
 # --- Команды ---
 MANUAL_TIMER_RE = r"^\s*через\s+(\d+)\s*(секунд[аы]?|сек|с|минут[аы]?|мин|м)?\s*$"
-UNDERWATER_RE = r"^\s*подводное\s+плавание\s*[!.,?]*\s*$"
-RACE_RE = r"^\s*начался\s+заезд\s*[!.,?]*\s*$"
+UNDERWATER_RE = r"\bподводное\s+плавание\b"     # поиск по тексту, как было с "ваш клан"
+RACE_RE = r"\bначался\s+заезд\b"                # поиск по тексту, как было с "ваш клан"
 BONUS_RE = r"^\s*следующий\s+бонус\s+через\s+(\d+)\s*(?:ч|час[а-яё]*)?\s*$"
 TIMER_PHRASE = r"^\s*таймер\s*$"           # команда "таймер" — только точное совпадение
 LOG_PHRASE = r"^\s*лог\s*$"                # команда "лог" — только точное совпадение
 
-BONUS_WORD = "бонус"               # что ищем в истории, когда разбираемся, кого напоминать о бонусе
+BONUS_WORD = "бонус"               # кого ищем в истории для уведомления о бонусе
+RACE_WORD = "гонка"                # кого ищем в истории для уведомления о заезде
 UNDERWATER_SECONDS = 600           # подводное плавание: 10 минут
 RACE_SECONDS = 600                 # заезд: 10 минут
 MIN_SECONDS = 10                   # нижняя граница ручного таймера
 MAX_SECONDS = 86400                # верхняя граница ручного таймера: сутки
 MIN_HOURS = 1                      # нижняя граница бонуса
 MAX_HOURS = 168                    # верхняя граница бонуса: неделя
-HIST_COUNT = 50                    # сколько последних сообщений смотрим при поиске автора "бонус"
+HIST_COUNT = 50                    # сколько последних сообщений смотрим при поиске авторов
 SCAN_INTERVAL = 2                  # период опроса бесед, сек
 
 # финальное сообщение по каждому типу (одно уведомление, когда время вышло)
@@ -113,14 +114,14 @@ def set_timer(peer_id, user_id, seconds, reason):
     log(f"Таймер '{reason}' в чате {peer_id}: упомяну id{user_id}, сработает в {send_time.strftime('%H:%M:%S')} ({format_duration(seconds)})")
     return send_time
 
-def find_bonus_author(ordered, trigger_index, fallback_id):
-    """Ищем последнего, кто до команды писал слово 'бонус'."""
+def find_word_author(ordered, trigger_index, word, fallback_id):
+    """Ищем последнего, кто до команды писал слово word."""
     earlier = ordered[:trigger_index]
     for msg in reversed(earlier):
         from_id = msg.get("from_id")
         if from_id is None or from_id < 0:
             continue
-        if BONUS_WORD in msg.get("text", "").lower():
+        if word in msg.get("text", "").lower():
             return from_id
     # не нашли — напомним автору самой команды
     return fallback_id
@@ -169,8 +170,8 @@ def process_messages():
             if (peer_id, mid) in triggered or old_texts.get(mid) == text:
                 continue
             # Сообщение новое или отредактировано
-            m_uw = underwater_trigger.match(text)
-            m_race = race_trigger.match(text)
+            m_uw = underwater_trigger.search(text)
+            m_race = race_trigger.search(text)
             m_bonus = bonus_trigger.match(text)
             m_manual = manual_trigger.match(text)
 
@@ -180,10 +181,16 @@ def process_messages():
                     if m_uw:
                         reason = "подводное плавание"
                         seconds = UNDERWATER_SECONDS
+                        who = from_id   # уведомляем автора команды
                     else:
                         reason = "заезд"
                         seconds = RACE_SECONDS
-                    set_timer(peer_id, from_id, seconds, reason)
+                        who = find_word_author(ordered, idx, RACE_WORD, fallback_id=from_id)
+                        if who == from_id:
+                            log(f"В {peer_id} не нашёл автора 'гонка' в истории — напомню автору команды id{from_id}")
+                        else:
+                            log(f"В {peer_id} автор 'гонка' найден по истории: id{who}")
+                    set_timer(peer_id, who, seconds, reason)
                     try:
                         send_message(
                             peer_id,
@@ -202,7 +209,7 @@ def process_messages():
                         except Exception as e:
                             log(f"Не удалось отправить отказ в {peer_id}: {e}")
                     else:
-                        who = find_bonus_author(ordered, idx, fallback_id=from_id)
+                        who = find_word_author(ordered, idx, BONUS_WORD, fallback_id=from_id)
                         if who == from_id:
                             log(f"В {peer_id} не нашёл автора 'бонус' в истории — напомню автору команды id{from_id}")
                         else:
