@@ -9,7 +9,7 @@ import vk_api.utils
 import re
 from datetime import datetime, timedelta
 
-BOT_VERSION = "2.1"
+BOT_VERSION = "2.2"
 TOKEN = os.getenv("VK_TOKEN", "")              # токен из переменных окружения
 GROUP_ID = int(os.getenv("VK_GROUP_ID", "0"))  # id группы бота — для лонгполла (кнопки)
 
@@ -126,13 +126,16 @@ def find_bonus_author(ordered, trigger_index, fallback_id):
     return fallback_id
 
 def process_messages():
-    """Основная логика: скан бесед, разбор новых сообщений."""
+    """Основная логика: скан бесед, разбор новых сообщений. Только беседы, личка игнорируется."""
     data = vk.messages.getConversations(count=200)
     for item in data["items"]:
         conv = item.get("conversation", {})
         last_msg = item.get("last_message") or {}
         peer_id = conv.get("peer_id") or last_msg.get("peer_id")
         if peer_id is None:
+            continue
+        # только беседы: у лички peer_id = id пользователя (< 2000000000)
+        if peer_id < 2000000000:
             continue
         last_id = last_msg.get("id")
         last_text = last_msg.get("text", "")
@@ -375,6 +378,9 @@ class ButtonPoll:
         payload = obj.get("payload", {})
         if peer_id is None or event_id is None:
             return
+        # в личке кнопки не обрабатываем: таймеры там не живут
+        if peer_id < 2000000000:
+            return
         if event_id in event_seen:
             return
         event_seen.add(event_id)
@@ -416,5 +422,5 @@ if __name__ == "__main__":
     if not TOKEN:
         log("ОШИБКА: не задан VK_TOKEN")
     else:
-        log(f"Бот {BOT_VERSION} запущен (скан {SCAN_INTERVAL} сек., кнопки через Long Poll). Команды: 'через N', 'подводное плавание', 'начался заезд', 'следующий бонус через N ч.', 'таймер'/'лог'.")
+        log(f"Бот {BOT_VERSION} запущен (скан {SCAN_INTERVAL} сек., только беседы, кнопки через Long Poll). Команды: 'через N', 'подводное плавание', 'начался заезд', 'следующий бонус через N ч.', 'таймер'/'лог'.")
         listen()
