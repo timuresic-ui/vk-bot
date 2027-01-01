@@ -9,7 +9,7 @@ import vk_api.utils
 import re
 from datetime import datetime, timedelta
 
-BOT_VERSION = "3.0"
+BOT_VERSION = "3.1"
 TOKEN = os.getenv("VK_TOKEN", "")              # токен из переменных окружения
 GROUP_ID = int(os.getenv("VK_GROUP_ID", "0"))  # id группы бота — для лонгполла (кнопки)
 
@@ -31,6 +31,7 @@ RACE_RE = r"^\s*гонка\s*[!.,?]*\s*$"           # "гонка" — толь�
 BONUS_RE = r"следующий\s+бонус\s+через\s+(\d+)\s*(?:ч|час[а-яё]*)?"   # поиск по тексту
 TIMER_PHRASE = r"^\s*таймер\s*$"               # команда "таймер" — только точное совпадение
 LOG_PHRASE = r"^\s*лог\s*$"                    # команда "лог" — только точное совпадение
+DELETE_RE = r"^\s*удалить\s+таймер\s+(\d+)\s*$"   # "удалить таймер 2" — только точное совпадение
 
 BONUS_WORD = "бонус"               # кого ищем в истории для уведомления о бонусе
 UNDERWATER_SECONDS = 600           # подводное плавание: 10 минут
@@ -61,6 +62,7 @@ race_trigger = re.compile(RACE_RE, re.IGNORECASE)
 bonus_trigger = re.compile(BONUS_RE, re.IGNORECASE)
 timer_trigger = re.compile(TIMER_PHRASE, re.IGNORECASE)
 log_trigger = re.compile(LOG_PHRASE, re.IGNORECASE)
+delete_trigger = re.compile(DELETE_RE, re.IGNORECASE)
 
 # --- Кнопка "Лог" ---
 LOG_KEYBOARD = json.dumps({
@@ -279,6 +281,7 @@ def process_messages():
             m_manual = manual_trigger.match(text) if is_human else None
             m_exact = exact_trigger.match(text) if is_human else None
             m_change = change_time_trigger.match(text) if is_human else None
+            m_delete = delete_trigger.match(text) if is_human else None
 
             if m_clan:
                 triggered.add((peer_id, mid))
@@ -390,6 +393,10 @@ def process_messages():
                             )
                         except Exception as e:
                             log(f"Не удалось отправить подтверждение в {peer_id}: {e}")
+            elif m_delete:
+                triggered.add((peer_id, mid))
+                if not first_scan:
+                    delete_timer(peer_id, int(m_delete.group(1)))
             elif m_change:
                 triggered.add((peer_id, mid))
                 if not first_scan:
@@ -428,6 +435,46 @@ def change_time(peer_id, seconds):
     try:
         send_message(peer_id, text)
         log(f"Клановый таймер изменён на {seconds} сек. (сохранение: {'да' if saved else 'нет'})")
+    except Exception as e:
+        log(f"Не удалось отправить подтверждение в {peer_id}: {e}")
+
+def delete_timer(peer_id, number):
+    """Удаляем таймер по номеру из списка 'лог' (нумерация та же, что и в списке)."""
+    now = datetime.now()
+    with state_lock:
+        chat_timers = sorted(
+            [t for t in pending_replies if t["peer_id"] == peer_id],
+            key=lambda t: t["send_time"],
+        )
+    if not chat_timers:
+        try:
+            send_message(peer_id, "Таймер не запущен — удалять нечего")
+        except Exception as e:
+            log(f"Не удалось отправить ответ в {peer_id}: {e}")
+        log(f"Удаление таймера {number} в {peer_id}: таймеров нет")
+        return
+    if not (1 <= number <= len(chat_timers)):
+        try:
+            send_message(peer_id, f"Нет таймера с номером {number}. Доступны номера 1–{len(chat_timers)} — смотри 'лог'")
+        except Exception as e:
+            log(f"Не удалось отправить отказ в {peer_id}: {e}")
+        log(f"Удаление таймера {number} в {peer_id}: номер вне диапазона")
+        return
+    target = chat_timers[number - 1]
+    with state_lock:
+        if target in pending_replies:
+            pending_replies.remove(target)
+    if target["user_id"]:
+        who = get_user_name(target["user_id"])
+    else:
+        who = "без упоминания"
+    left = (target["send_time"] - now).total_seconds()
+    try:
+        send_message(
+            peer_id,
+            f"Таймер №{number} удалён: {target['reason']} — {who} — осталось {format_remaining(left)}",
+        )
+        log(f"Удалён таймер №{number} ({target['reason']}) в {peer_id}")
     except Exception as e:
         log(f"Не удалось отправить подтверждение в {peer_id}: {e}")
 
@@ -621,5 +668,5 @@ if __name__ == "__main__":
     if not TOKEN:
         log("ОШИБКА: не задан VK_TOKEN")
     else:
-        log(f"Бот {BOT_VERSION} запущен (скан {SCAN_INTERVAL} сек., только беседы, кнопки через Long Poll, клановый таймер {TIMEOUT_SECONDS} сек.). Команды: 'ваш клан', 'про', 'изменить время N', 'через N', 'подводное плавание', 'гонка', 'следующий бонус через N ч.', 'таймер'/'лог'.")
+        log(f"Бот {BOT_VERSION} запущен (скан {SCAN_INTERVAL} сек., только беседы, кнопки через Long Poll, клановый таймер {TIMEOUT_SECONDS} сек.). Команды: 'ваш клан', 'про', 'изменить время N', 'через N', 'подводное плавание', 'гонка', 'следующий бонус через N ч.', 'таймер'/'лог', 'удалить таймер N'.")
         listen()
