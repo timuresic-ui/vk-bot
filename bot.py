@@ -9,7 +9,7 @@ import vk_api.utils
 import re
 from datetime import datetime, timedelta
 
-BOT_VERSION = "3.1"
+BOT_VERSION = "3.2"
 TOKEN = os.getenv("VK_TOKEN", "")              # токен из переменных окружения
 GROUP_ID = int(os.getenv("VK_GROUP_ID", "0"))  # id группы бота — для лонгполла (кнопки)
 
@@ -116,7 +116,7 @@ last_seen = {}
 triggered = set()
 # id нажатий кнопок — защита от повторной доставки события
 event_seen = set()
-# user_id -> "Имя Фамилия" — кэш имён для списка таймеров
+# user_id -> "Имя Фамилия" — кэш имён для списка таймеров и уведомлений
 user_names = {}
 # (время последнего кланового триггера, чат) — для напоминания о тишине
 last_trigger = None
@@ -508,20 +508,21 @@ def answer_timer(peer_id):
         log(f"Не удалось отправить ответ на 'лог' в {peer_id}: {e}")
 
 def check_pending():
-    """Уведомляем ровно один раз, когда время таймера вышло."""
+    """Уведомляем ровно один раз, когда время таймера вышло. В упоминании — имя человека."""
     now = datetime.now()
     with state_lock:
         due = [t for t in pending_replies if now >= t["send_time"]]
     for t in due:
+        body = FINAL_TEXTS.get(t["reason"])
         if t["reason"] == "ваш клан":
-            body = REPLY_TEXT.format(m=TIMEOUT_SECONDS // 60, s=TIMEOUT_SECONDS % 60)
-            text = f"[id{t['user_id']}|Привет!] {body}"
+            body = REPLY_TEXT
+        if body and "{m}" in body:
+            body = body.format(m=TIMEOUT_SECONDS // 60, s=TIMEOUT_SECONDS % 60)
+        if t["user_id"]:
+            name = get_user_name(t["user_id"])
+            text = f"[id{t['user_id']}|{name}], {body}"
         else:
-            mention = f"[id{t['user_id']}|Время!] " if t["user_id"] else ""
-            body = FINAL_TEXTS[t["reason"]]
-            if "{m}" in body:  # на случай формата в 'про'
-                body = body.format(m=TIMEOUT_SECONDS // 60, s=TIMEOUT_SECONDS % 60)
-            text = f"{mention}{body}"
+            text = body
         try:
             send_message(t["peer_id"], text)
         except Exception as e:
