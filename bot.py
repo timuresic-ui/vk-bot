@@ -9,36 +9,52 @@ import vk_api.utils
 import re
 from datetime import datetime, timedelta
 
-BOT_VERSION = "2.7"
+BOT_VERSION = "3.0"
 TOKEN = os.getenv("VK_TOKEN", "")              # токен из переменных окружения
 GROUP_ID = int(os.getenv("VK_GROUP_ID", "0"))  # id группы бота — для лонгполла (кнопки)
 
-# --- Команды ---
+# --- Клановая линия ---
+PHRASE = r"\bваш\s+клан\b"                     # поиск по тексту
+EXACT_PHRASE = r"^\s*про\s*$"                  # команда "про" — только точное совпадение
+CHANGE_TIME_PHRASE = r"^\s*изменить\s+время\s+(\d+)\s*$"
+PING_TEXT = "пуньк"
+REPLY_TEXT = "Клан найден! Ответ через {m} мин. {s} сек."
+IDLE_TIMEOUT = 600                             # 10 минут тишины после кланового триггера
+IDLE_TEXT = "Где атаки? Я уже красный"
+GORILLA_MARK = "@gorillabot"                   # признак, что Gorilla отвечает на команду атаки
+ATTACK_WORD = "атака"                          # что ищем в командах, когда ищем заказчика
+
+# --- Линия таймеров ---
 MANUAL_TIMER_RE = r"^\s*через\s+(\d+)\s*(секунд[аы]?|сек|с|минут[аы]?|мин|м)?\s*$"
-UNDERWATER_RE = r"\bподводное\s+плавание\b"     # поиск по тексту
-RACE_RE = r"^\s*гонка\s*[!.,?]*\s*$"            # "гонка" — только отдельным словом
+UNDERWATER_RE = r"\bподводное\s+плавание\b"    # поиск по тексту
+RACE_RE = r"^\s*гонка\s*[!.,?]*\s*$"           # "гонка" — только отдельным словом
 BONUS_RE = r"следующий\s+бонус\s+через\s+(\d+)\s*(?:ч|час[а-яё]*)?"   # поиск по тексту
-TIMER_PHRASE = r"^\s*таймер\s*$"           # команда "таймер" — только точное совпадение
-LOG_PHRASE = r"^\s*лог\s*$"                # команда "лог" — только точное совпадение
+TIMER_PHRASE = r"^\s*таймер\s*$"               # команда "таймер" — только точное совпадение
+LOG_PHRASE = r"^\s*лог\s*$"                    # команда "лог" — только точное совпадение
 
 BONUS_WORD = "бонус"               # кого ищем в истории для уведомления о бонусе
 UNDERWATER_SECONDS = 600           # подводное плавание: 10 минут
 RACE_SECONDS = 600                 # гонка: 10 минут
-MIN_SECONDS = 10                   # нижняя граница ручного таймера
-MAX_SECONDS = 86400                # верхняя граница ручного таймера: сутки
+MIN_SECONDS = 10                   # нижняя граница таймеров
+MAX_SECONDS = 86400                # верхняя граница таймеров: сутки
 MIN_HOURS = 1                      # нижняя граница бонуса
 MAX_HOURS = 168                    # верхняя граница бонуса: неделя
 HIST_COUNT = 50                    # сколько последних сообщений смотрим при поиске авторов
 SCAN_INTERVAL = 2                  # период опроса бесед, сек
 
-# финальное сообщение по каждому типу (одно уведомление, когда время вышло)
+# финальное сообщение по каждому типу (одно уведомление, когда время вышло).
+# "ваш клан" формируется отдельно — в нём текст зависит от текущего TIMEOUT_SECONDS
 FINAL_TEXTS = {
+    "про": "Клан найден! Ответ через {m} мин. {s} сек.",
     "вручную": "Время вышло!",
     "подводное плавание": "Подводное плавание — время вышло, всплывай!",
     "гонка": "Гонка — время вышло!",
     "бонус": "Бонус доступен!",
 }
 
+trigger = re.compile(PHRASE, re.IGNORECASE)
+exact_trigger = re.compile(EXACT_PHRASE, re.IGNORECASE)
+change_time_trigger = re.compile(CHANGE_TIME_PHRASE, re.IGNORECASE)
 manual_trigger = re.compile(MANUAL_TIMER_RE, re.IGNORECASE)
 underwater_trigger = re.compile(UNDERWATER_RE, re.IGNORECASE)
 race_trigger = re.compile(RACE_RE, re.IGNORECASE)
@@ -59,10 +75,35 @@ LOG_KEYBOARD = json.dumps({
     }]]
 })
 
+# --- Хранение кланового таймера между перезапусками ---
+DATA_DIR = os.getenv("DATA_DIR", "/app/data")
+SETTINGS_FILE = os.path.join(DATA_DIR, "timer_settings.json")
+
+def load_timeout():
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            value = int(json.load(f).get("timeout_seconds", 410))
+            if MIN_SECONDS <= value <= MAX_SECONDS:
+                return value
+    except (FileNotFoundError, ValueError, OSError, json.JSONDecodeError):
+        pass
+    return 410
+
+def save_timeout(value):
+    try:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump({"timeout_seconds": value}, f)
+        return True
+    except OSError as e:
+        log(f"Не удалось сохранить настройку таймера: {e}")
+        return False
+
+TIMEOUT_SECONDS = load_timeout()   # клановый таймер: 6 мин 50 сек по умолчанию
+
 vk_session = vk_api.VkApi(token=TOKEN)
 vk = vk_session.get_api()
 
-# таймер — словарь: peer_id, user_id (кого упомянуть), send_time, reason
+# таймер — словарь: peer_id, user_id (кого упомянуть; None — без упоминания), send_time, reason
 pending_replies = []
 
 # peer_id -> {msg_id: текст} — что бот видел в этой беседе в прошлый скан
@@ -75,6 +116,8 @@ triggered = set()
 event_seen = set()
 # user_id -> "Имя Фамилия" — кэш имён для списка таймеров
 user_names = {}
+# (время последнего кланового триггера, чат) — для напоминания о тишине
+last_trigger = None
 # блокировка на запись общих структур из двух потоков
 state_lock = threading.Lock()
 
@@ -122,7 +165,7 @@ def format_duration(seconds):
     return f"{seconds} сек."
 
 def set_timer(peer_id, user_id, seconds, reason):
-    """Ставим таймер. user_id может быть None — тогда в финале упоминания не будет."""
+    """Ставим таймер. Возвращает время срабатывания."""
     send_time = datetime.now() + timedelta(seconds=seconds)
     with state_lock:
         pending_replies.append({
@@ -134,19 +177,43 @@ def set_timer(peer_id, user_id, seconds, reason):
     log(f"Таймер '{reason}' в чате {peer_id}: упомяну {('id' + str(user_id)) if user_id else 'без упоминания'}, сработает в {send_time.strftime('%H:%M:%S')} ({format_duration(seconds)})")
     return send_time
 
-def find_word_author(ordered, trigger_index, word, exclude_ids=None):
-    """Ищем последнего, кто до команды писал слово word. exclude_ids — чьи сообщения игнорировать."""
-    if exclude_ids is None:
-        exclude_ids = set()
+def find_word_author(ordered, trigger_index, word):
+    """Ищем последнего, кто до команды писал слово word (только люди)."""
     earlier = ordered[:trigger_index]
     for msg in reversed(earlier):
         from_id = msg.get("from_id")
-        if from_id is None or from_id <= 0 or from_id in exclude_ids:
+        if from_id is None or from_id <= 0:
             continue
         if word in msg.get("text", "").lower():
             return from_id
     # не нашли
     return None
+
+def find_commander(ordered, trigger_index, fallback_id):
+    """Ищем автора команды атаки: идём назад по истории, пропуская ботов и сообщества."""
+    earlier = ordered[:trigger_index]
+    # 1. Последнее сообщение от человека со словом «атака»
+    who = find_word_author(ordered, trigger_index, ATTACK_WORD)
+    if who is not None:
+        return who
+    # 2. Запасной вариант — последнее сообщение от человека
+    for msg in reversed(earlier):
+        from_id = msg.get("from_id")
+        if from_id is not None and from_id > 0:
+            return from_id
+    # 3. Совсем ничего не нашли — упоминаем автора триггера
+    return fallback_id
+
+def fire(peer_id, mention_id, reason="ваш клан"):
+    """Клановый сценарий: отправляем 'пуньк' с кнопкой и ставим таймер."""
+    global last_trigger
+    try:
+        send_message(peer_id, PING_TEXT, keyboard=LOG_KEYBOARD)
+        log(f"Отправил '{PING_TEXT}' (с кнопкой 'Лог') в чат {peer_id}")
+    except Exception as e:
+        log(f"Не удалось отправить '{PING_TEXT}' в {peer_id}: {e}")
+    set_timer(peer_id, mention_id, TIMEOUT_SECONDS, reason)
+    last_trigger = (datetime.now(), peer_id)
 
 def process_messages():
     """Основная логика: скан бесед, разбор новых сообщений. Только беседы, личка игнорируется."""
@@ -191,37 +258,57 @@ def process_messages():
             # свои сообщения сообщества бота не обрабатываем никогда
             if from_id == -GROUP_ID:
                 continue
-            # сообщения от сообществ: слушаем только их команды про бонус
-            m_bonus = bonus_trigger.search(text) if from_id < 0 else None
-            if from_id < 0 and not m_bonus:
-                continue
+            # сообщения от сообществ: слушаем только "ваш клан" (Gorilla) и бонус
+            if from_id < 0:
+                if trigger.search(text):
+                    pass  # обрабатываем ниже, как клановый
+                elif bonus_trigger.search(text):
+                    pass  # обрабатываем ниже, как бонус
+                else:
+                    continue
+            is_community = from_id < 0
+            is_human = from_id > 0
 
             if (peer_id, mid) in triggered or old_texts.get(mid) == text:
                 continue
             # Сообщение новое или отредактировано
-            m_uw = underwater_trigger.search(text) if from_id > 0 else None
-            m_race = race_trigger.search(text) if from_id > 0 else None
-            m_manual = manual_trigger.match(text) if from_id > 0 else None
+            m_clan = trigger.search(text)
+            m_bonus = bonus_trigger.search(text)
+            m_uw = underwater_trigger.search(text) if is_human else None
+            m_race = race_trigger.search(text) if is_human else None
+            m_manual = manual_trigger.match(text) if is_human else None
+            m_exact = exact_trigger.match(text) if is_human else None
+            m_change = change_time_trigger.match(text) if is_human else None
 
-            if m_uw or m_race:
+            if m_clan:
                 triggered.add((peer_id, mid))
-                if not first_scan:        # при первом скане старьё не обрабатываем
-                    if m_uw:
-                        reason = "подводное плавание"
-                        seconds = UNDERWATER_SECONDS
+                if not first_scan:        # при первом скане старьё не пунькаем
+                    mention_id = None
+                    if is_community:
+                        # Gorilla отвечает на команду атаки — ищем, кто команду подал
+                        reply = msg.get("reply_message") or {}
+                        rid = reply.get("from_id")
+                        if rid is not None and rid > 0:
+                            mention_id = rid
+                            log(f"У Gorilla есть reply — заказчик id{rid}")
+                        if mention_id is None:
+                            mention_id = find_commander(ordered, idx, None)
+                            log(f"Заказчик найден по истории: id{mention_id}")
                     else:
-                        reason = "гонка"
-                        seconds = RACE_SECONDS
-                    # обе команды уведомляют автора сообщения
-                    set_timer(peer_id, from_id, seconds, reason)
-                    try:
-                        send_message(
-                            peer_id,
-                            f"{reason.capitalize()}: таймер на {format_duration(seconds)} запущен",
-                            keyboard=LOG_KEYBOARD,
-                        )
-                    except Exception as e:
-                        log(f"Не удалось отправить подтверждение в {peer_id}: {e}")
+                        # «ваш клан» от человека — упоминаем автора предыдущего сообщения
+                        mention_id = None
+                        for m in reversed(ordered[:idx]):
+                            pf = m.get("from_id")
+                            if pf is not None and pf > 0:
+                                mention_id = pf
+                                break
+                        if mention_id is None:
+                            mention_id = from_id
+                            log(f"Предыдущее сообщение не найдено — упоминаю автора триггера id{from_id}")
+                    if mention_id is not None:
+                        fire(peer_id, mention_id)
+                    else:
+                        log(f"В {peer_id} не удалось определить заказчика — таймер не поставлен")
             elif m_bonus:
                 triggered.add((peer_id, mid))
                 if not first_scan:
@@ -253,6 +340,30 @@ def process_messages():
                                 )
                         except Exception as e:
                             log(f"Не удалось отправить подтверждение в {peer_id}: {e}")
+            elif m_uw or m_race:
+                triggered.add((peer_id, mid))
+                if not first_scan:
+                    if m_uw:
+                        reason = "подводное плавание"
+                        seconds = UNDERWATER_SECONDS
+                    else:
+                        reason = "гонка"
+                        seconds = RACE_SECONDS
+                    # обе команды уведомляют автора сообщения
+                    set_timer(peer_id, from_id, seconds, reason)
+                    try:
+                        send_message(
+                            peer_id,
+                            f"{reason.capitalize()}: таймер на {format_duration(seconds)} запущен",
+                            keyboard=LOG_KEYBOARD,
+                        )
+                    except Exception as e:
+                        log(f"Не удалось отправить подтверждение в {peer_id}: {e}")
+            elif m_exact:
+                triggered.add((peer_id, mid))
+                if not first_scan:
+                    # «про»: упоминаем самого автора команды
+                    fire(peer_id, from_id, reason="про")
             elif m_manual:
                 triggered.add((peer_id, mid))
                 if not first_scan:
@@ -279,6 +390,10 @@ def process_messages():
                             )
                         except Exception as e:
                             log(f"Не удалось отправить подтверждение в {peer_id}: {e}")
+            elif m_change:
+                triggered.add((peer_id, mid))
+                if not first_scan:
+                    change_time(peer_id, int(m_change.group(1)))
             elif timer_trigger.match(text) or log_trigger.match(text):
                 if not first_scan:
                     triggered.add((peer_id, mid))
@@ -293,6 +408,28 @@ def process_messages():
                 for k in list(last_seen)[:len(last_seen) - 300]:
                     last_seen.pop(k, None)
                     seen_texts.pop(k, None)
+
+def change_time(peer_id, seconds):
+    """Меняем клановый таймер и сохраняем настройку на диск."""
+    global TIMEOUT_SECONDS
+    if not (MIN_SECONDS <= seconds <= MAX_SECONDS):
+        try:
+            send_message(peer_id, f"Время должно быть от {MIN_SECONDS} до {MAX_SECONDS} секунд")
+        except Exception as e:
+            log(f"Не удалось отправить отказ в {peer_id}: {e}")
+        log(f"Отклонено значение {seconds} сек.")
+        return
+    TIMEOUT_SECONDS = seconds
+    saved = save_timeout(seconds)
+    if saved:
+        text = f"Клановый таймер изменён: теперь ответ придёт через {format_remaining(seconds)}"
+    else:
+        text = f"Клановый таймер изменён на {format_remaining(seconds)}, но сохранить настройку не удалось — после перезапуска вернётся прежняя"
+    try:
+        send_message(peer_id, text)
+        log(f"Клановый таймер изменён на {seconds} сек. (сохранение: {'да' if saved else 'нет'})")
+    except Exception as e:
+        log(f"Не удалось отправить подтверждение в {peer_id}: {e}")
 
 def answer_timer(peer_id):
     """Отвечаем списком всех таймеров в этом чате: причина, имя, сколько осталось."""
@@ -329,15 +466,37 @@ def check_pending():
     with state_lock:
         due = [t for t in pending_replies if now >= t["send_time"]]
     for t in due:
-        mention = f"[id{t['user_id']}|Время!] " if t["user_id"] else ""
+        if t["reason"] == "ваш клан":
+            body = REPLY_TEXT.format(m=TIMEOUT_SECONDS // 60, s=TIMEOUT_SECONDS % 60)
+            text = f"[id{t['user_id']}|Привет!] {body}"
+        else:
+            mention = f"[id{t['user_id']}|Время!] " if t["user_id"] else ""
+            body = FINAL_TEXTS[t["reason"]]
+            if "{m}" in body:  # на случай формата в 'про'
+                body = body.format(m=TIMEOUT_SECONDS // 60, s=TIMEOUT_SECONDS % 60)
+            text = f"{mention}{body}"
         try:
-            send_message(t["peer_id"], f"{mention}{FINAL_TEXTS[t['reason']]}")
+            send_message(t["peer_id"], text)
         except Exception as e:
             log(f"Не удалось отправить в {t['peer_id']}: {e}")
         with state_lock:
             if t in pending_replies:
                 pending_replies.remove(t)
         log(f"Таймер '{t['reason']}' сработал, ответ отправлен в {t['peer_id']}.")
+
+def check_idle():
+    """Если 10 минут после последнего кланового триггера нет нового — напоминаем."""
+    global last_trigger
+    if last_trigger is None:
+        return
+    last_time, peer_id = last_trigger
+    if datetime.now() - last_time >= timedelta(seconds=IDLE_TIMEOUT):
+        try:
+            send_message(peer_id, IDLE_TEXT)
+            log(f"Отправил напоминание в чат {peer_id} после {IDLE_TIMEOUT // 60} минут тишины")
+        except Exception as e:
+            log(f"Не удалось отправить напоминание в {peer_id}: {e}")
+        last_trigger = None
 
 # --- Long Poll: только для нажатий кнопок ---
 class ButtonPoll:
@@ -449,6 +608,7 @@ def listen():
         try:
             process_messages()
             check_pending()
+            check_idle()
         except Exception:
             log(f"Ошибка в основном цикле:\n{traceback.format_exc()}")
             time.sleep(5)
@@ -461,5 +621,5 @@ if __name__ == "__main__":
     if not TOKEN:
         log("ОШИБКА: не задан VK_TOKEN")
     else:
-        log(f"Бот {BOT_VERSION} запущен (скан {SCAN_INTERVAL} сек., только беседы, кнопки через Long Poll). Команды: 'через N', 'подводное плавание', 'гонка', 'следующий бонус через N ч.' (в том числе от сообществ), 'таймер'/'лог'.")
+        log(f"Бот {BOT_VERSION} запущен (скан {SCAN_INTERVAL} сек., только беседы, кнопки через Long Poll, клановый таймер {TIMEOUT_SECONDS} сек.). Команды: 'ваш клан', 'про', 'изменить время N', 'через N', 'подводное плавание', 'гонка', 'следующий бонус через N ч.', 'таймер'/'лог'.")
         listen()
